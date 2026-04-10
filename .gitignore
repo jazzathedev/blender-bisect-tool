@@ -1,0 +1,12 @@
+# Blender installation folders (major.minor versioned dirs)
+[0-9]*/
+
+# Leftover zips and aria2c temp file
+*.zip
+_aria2c_input.txt
+
+# Bisect logs
+*_bisect.log
+
+# Python cache
+__pycache__/
