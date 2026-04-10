@@ -269,14 +269,42 @@ def _dest_dir(filename: str) -> Path:
 
 
 def download_all(artifacts: list) -> list[tuple]:
-    """Download missing files; return list of (artifact, local_path) for all."""
-    pending = []
+    """Download missing files; return (artifact, path) for files present on disk.
+
+    Archives that were already extracted and recycled are silently skipped —
+    the extracted folder is the source of truth, not the archive file.
+    """
+    pending: list[tuple] = []
+    present: list[tuple] = []   # zip still on disk — include in verify/extract/recycle
+    done:    list[str]   = []   # already extracted — nothing left to do
+
     for art in artifacts:
-        dest = _dest_dir(art["filename"]) / art["filename"]
+        dest_dir = _dest_dir(art["filename"])
+        dest     = dest_dir / art["filename"]
+
         if dest.exists():
-            print(f"  Already present: {art['filename']}")
+            present.append((art, dest))
+        elif art["ext"] in EXTRACTABLE:
+            # Archive may have been extracted then recycled — check the extracted folder
+            name = art["filename"]
+            for suffix in (".tar.xz", ".tar.bz2", ".zip"):
+                if name.endswith(suffix):
+                    stem = name[: -len(suffix)]
+                    break
+            else:
+                stem = Path(name).stem
+            extracted = dest_dir / stem
+            if extracted.exists() and any(extracted.iterdir()):
+                done.append(name)
+            else:
+                pending.append((art, dest))
         else:
             pending.append((art, dest))
+
+    if done:
+        print(f"  Already extracted: {len(done)} archive(s) — skipping.")
+    for art, dest in present:
+        print(f"  Already on disk  : {art['filename']}")
 
     if pending:
         lines: list[str] = []
@@ -297,9 +325,17 @@ def download_all(artifacts: list) -> list[tuple]:
         finally:
             input_file.unlink(missing_ok=True)
     else:
-        print("  All files already present — skipping download.")
+        if not done and not present:
+            print("  Nothing to download.")
 
-    return [(art, _dest_dir(art["filename"]) / art["filename"]) for art in artifacts]
+    # Return only artifacts whose file is actually on disk (skip already-extracted zips)
+    result = list(present)
+    for art, dest in pending:
+        if dest.exists():
+            result.append((art, dest))
+        else:
+            print(f"  WARNING: expected file not on disk after download: {art['filename']}")
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -331,46 +367,102 @@ def verify_all(downloaded: list) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Extract (7z, zips only)
+# Extract (7z — zip, tar.xz, tar.bz2; dmg skipped on Windows)
 # ---------------------------------------------------------------------------
 
-def _extract_one(path: Path, out_dir: Path) -> bool:
-    stem = path.stem
+EXTRACTABLE = {"zip", "tar.xz", "tar.bz2"}
+
+
+def _7z(args: list, **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.run(["7z"] + args, capture_output=True, text=True, **kwargs)
+
+
+def _find_extracted(out_dir: Path, mtime_after: float) -> Path | None:
+    """Return the newest blender-* dir created after mtime_after, or None."""
+    candidates = sorted(
+        (d for d in out_dir.iterdir()
+         if d.is_dir() and d.name.lower().startswith("blender")
+         and d.stat().st_mtime >= mtime_after),
+        key=lambda d: d.stat().st_mtime, reverse=True,
+    )
+    return candidates[0] if candidates else None
+
+
+def _extract_one(path: Path, out_dir: Path, ext: str) -> bool:
+    # Derive expected folder name: strip all archive suffixes (.tar.xz, .tar.bz2, .zip)
+    name = path.name
+    for suffix in (".tar.xz", ".tar.bz2", ".zip"):
+        if name.endswith(suffix):
+            stem = name[: -len(suffix)]
+            break
+    else:
+        stem = path.stem
+
     target = out_dir / stem
     if target.exists() and any(target.iterdir()):
         (target / "portable").mkdir(exist_ok=True)
         print(f"  Skip (exists): {stem}")
         return True
+
     print(f"  Extracting: {path.name}")
-    result = subprocess.run(
-        ["7z", "x", str(path), f"-o{out_dir}", "-y"],
-        capture_output=True, text=True,
-    )
-    if result.returncode != 0:
-        print(f"  ERROR: {result.stderr.strip()}")
-        return False
-    if not target.exists():
-        candidates = sorted(
-            (d for d in out_dir.iterdir() if d.is_dir() and d.name.lower().startswith("blender")),
-            key=lambda d: d.stat().st_mtime, reverse=True,
-        )
-        if candidates:
-            target = candidates[0]
+    t0 = path.stat().st_mtime  # timestamp anchor for locating extracted dir
+
+    if ext == "zip":
+        r = _7z(["x", str(path), f"-o{out_dir}", "-y"])
+        if r.returncode != 0:
+            print(f"  ERROR: {r.stderr.strip()}")
+            return False
+
+    elif ext in ("tar.xz", "tar.bz2"):
+        # Step 1: decompress → .tar in a temp subdir, then extract the tar
+        tmp = out_dir / f"_tmp_{stem}"
+        tmp.mkdir(exist_ok=True)
+        r = _7z(["x", str(path), f"-o{tmp}", "-y"])
+        if r.returncode != 0:
+            print(f"  ERROR (decompress): {r.stderr.strip()}")
+            shutil.rmtree(tmp, ignore_errors=True)
+            return False
+        tars = list(tmp.glob("*.tar"))
+        if not tars:
+            print(f"  ERROR: no .tar found after decompressing {path.name}")
+            shutil.rmtree(tmp, ignore_errors=True)
+            return False
+        r = _7z(["x", str(tars[0]), f"-o{out_dir}", "-y"])
+        shutil.rmtree(tmp, ignore_errors=True)
+        if r.returncode != 0:
+            print(f"  ERROR (untar): {r.stderr.strip()}")
+            return False
+
+    else:
+        print(f"  Skipping unsupported format: {path.name}")
+        return True
+
+    if not (target.exists() and any(target.iterdir())):
+        found = _find_extracted(out_dir, t0)
+        if found:
+            target = found
         else:
             print(f"  WARNING: extracted folder not found for {path.name}")
             return True
+
     (target / "portable").mkdir(exist_ok=True)
     return True
 
 
 def extract_all(downloaded: list):
-    zips = [(art, path) for art, path in downloaded if path.exists() and art["ext"] == "zip"]
-    if not zips:
-        print(f"\n[3/4] No zips to extract.")
+    extractable = [
+        (art, path) for art, path in downloaded
+        if path.exists() and art["ext"] in EXTRACTABLE
+    ]
+    if not extractable:
+        print(f"\n[3/4] No archives to extract.")
         return
-    print(f"\n[3/4] Extracting {len(zips)} zip(s) ({CONCURRENCY} concurrent)…")
+    print(f"\n[3/4] Extracting {len(extractable)} archive(s) ({CONCURRENCY} concurrent)…")
     with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
-        futures = {pool.submit(_extract_one, path, path.parent): path for _, path in zips}
+        futures = {
+            pool.submit(_extract_one, path, path.parent, art["ext"]): path
+            for art, path in extractable
+        }
         for fut in as_completed(futures):
             try:
                 fut.result()
@@ -382,11 +474,11 @@ def extract_all(downloaded: list):
 # Recycle
 # ---------------------------------------------------------------------------
 
-def recycle_zips(downloaded: list):
+def recycle_archives(downloaded: list):
     from send2trash import send2trash
-    zips = [path for art, path in downloaded if path.exists() and art["ext"] == "zip"]
-    print(f"\n[4/4] Recycling {len(zips)} zip(s)…")
-    for path in zips:
+    archives = [path for art, path in downloaded if path.exists() and art["ext"] in EXTRACTABLE]
+    print(f"\n[4/4] Recycling {len(archives)} archive(s)…")
+    for path in archives:
         send2trash(str(path))
         print(f"  Recycled: {path.name}")
 
@@ -463,7 +555,7 @@ def main():
     verify_all(downloaded)
 
     extract_all(downloaded)
-    recycle_zips(downloaded)
+    recycle_archives(downloaded)
 
     print("\n✓ Done.")
 
