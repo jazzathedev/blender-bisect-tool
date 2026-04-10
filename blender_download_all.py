@@ -58,7 +58,8 @@ DEFAULT_EXT         = "zip"
 # ---------------------------------------------------------------------------
 
 def _fetch(url: str) -> str:
-    with urllib.request.urlopen(url, timeout=30) as r:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
         return r.read().decode("utf-8", errors="replace")
 
 
