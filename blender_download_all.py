@@ -247,6 +247,43 @@ def load_cache() -> list:
     return json.loads(CACHE_FILE.read_text(encoding="utf-8"))["releases"]
 
 
+def normalize_extracted_folders(artifacts: list):
+    """Rename extracted folders whose internal name differs from the expected stem.
+
+    Only renames when the version string appears in the folder name — safe to
+    match unambiguously. Folders like 'blender-windows64' (no version in name)
+    are left alone; those zips will be re-downloaded and correctly renamed on
+    the next run.
+    """
+    renamed = 0
+    for art in artifacts:
+        if art["ext"] not in EXTRACTABLE:
+            continue
+        name = art["filename"]
+        for suffix in (".tar.xz", ".tar.bz2", ".zip", ".dmg"):
+            if name.endswith(suffix):
+                stem = name[: -len(suffix)]
+                break
+        else:
+            continue
+        dest_dir = ROOT_DIR / _major_minor(name)
+        target   = dest_dir / stem
+        if target.exists():
+            continue
+        ver_m = re.search(r"blender-(\d+\.\d+(?:\.\d+)?[a-z]?)-", name)
+        if not ver_m:
+            continue
+        ver = ver_m.group(1)
+        for d in dest_dir.iterdir():
+            if d.is_dir() and ver in d.name and d != target:
+                print(f"  Normalising: {d.name} → {stem}")
+                d.rename(target)
+                renamed += 1
+                break
+    if renamed:
+        print(f"  Renamed {renamed} folder(s) to match expected stems.")
+
+
 def filter_artifacts(releases: list, platform: str, arch: str, ext: str) -> list[dict]:
     result = []
     for rel in releases:
@@ -488,11 +525,14 @@ def _extract_one(path: Path, out_dir: Path, ext: str) -> bool:
 
     if not (target.exists() and any(target.iterdir())):
         found = _find_extracted(out_dir, t0)
-        if found:
-            target = found
-        else:
+        if not found:
             print(f"  WARNING: extracted folder not found for {path.name}")
             return True
+        # Rename mismatched internal folder to the expected stem so future
+        # skip checks work (older zips package their folder under a different name).
+        if found != target:
+            print(f"  Renaming: {found.name} → {stem}")
+            found.rename(target)
 
     (target / "portable").mkdir(exist_ok=True)
     return True
@@ -602,6 +642,8 @@ def main():
             f"No {args.platform}/{args.arch} .{args.ext} builds found in cache.\n"
             f"Try --refresh, or check available platforms/arches in versions.json."
         )
+
+    normalize_extracted_folders(artifacts)
 
     print(f"\n[1/4] Downloading {len(artifacts)} file(s)…")
     downloaded = download_all(artifacts)
