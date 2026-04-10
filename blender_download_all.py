@@ -217,7 +217,14 @@ def discover_releases(min_version: tuple) -> list[dict]:
             ver = vm.group(1) if vm else "?"
             by_ver.setdefault(ver, []).append(art)
 
-        for ver in sorted(by_ver):
+        def _ver_key(v: str):
+            m = re.search(r'(\d+)\.(\d+)(?:\.(\d+))?([a-z]?)', v)
+            if not m:
+                return (0, 0, 0, 0)
+            return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0),
+                    ord(m.group(4)) - ord('a') + 1 if m.group(4) else 0)
+
+        for ver in sorted(by_ver, key=_ver_key):
             releases.append({"version": ver, "folder": folder, "artifacts": by_ver[ver]})
 
     return releases
@@ -267,6 +274,8 @@ def normalize_extracted_folders(artifacts: list):
         else:
             continue
         dest_dir = ROOT_DIR / _major_minor(name)
+        if not dest_dir.exists():
+            continue
         target   = dest_dir / stem
         if target.exists():
             continue
@@ -284,11 +293,11 @@ def normalize_extracted_folders(artifacts: list):
         print(f"  Renamed {renamed} folder(s) to match expected stems.")
 
 
-def filter_artifacts(releases: list, platform: str, arch: str, ext: str) -> list[dict]:
+def filter_artifacts(releases: list, plat: str, arch: str, ext: str) -> list[dict]:
     result = []
     for rel in releases:
         for art in rel["artifacts"]:
-            if art["platform"] == platform and art["arch"] == arch and art["ext"] == ext:
+            if art["platform"] == plat and art["arch"] == arch and art["ext"] == ext:
                 result.append(art)
     return result
 
@@ -438,6 +447,7 @@ def _extract_dmg(path: Path, out_dir: Path, stem: str) -> bool:
         print(f"  ERROR mounting {path.name}: {r.stderr.decode().strip()}")
         return False
 
+    mpoint = None
     try:
         plist  = plistlib.loads(r.stdout)
         mpoint = next(
@@ -447,9 +457,10 @@ def _extract_dmg(path: Path, out_dir: Path, stem: str) -> bool:
         )
     except Exception as e:
         print(f"  ERROR parsing hdiutil output: {e}")
-        return False
 
     if not mpoint:
+        # Always detach even if parsing failed — mount is still live
+        subprocess.run(["hdiutil", "detach", r.stdout.decode()[:50]], capture_output=True)
         print(f"  ERROR: no mount point found for {path.name}")
         return False
 
