@@ -307,6 +307,19 @@ def normalize_extracted_folders(artifacts: list):
         print(f"  Renamed {renamed} folder(s) to match expected stems.")
 
 
+def filter_by_min_version(releases: list, min_version: tuple) -> list:
+    result = []
+    for rel in releases:
+        parts = rel["version"].split(".")
+        try:
+            ver = tuple(int(x) for x in parts[:2])
+        except ValueError:
+            ver = (0, 0)
+        if ver >= min_version:
+            result.append(rel)
+    return result
+
+
 def filter_artifacts(releases: list, plat: str, arch: str, ext: str) -> list[dict]:
     result = []
     for rel in releases:
@@ -670,8 +683,8 @@ def main():
     )
     ap.add_argument(
         "--min-version",
-        default="2.80",
-        help="Minimum Blender version, e.g. 3.0  (only used with --refresh, default: 2.80)",
+        default=".".join(str(x) for x in DEFAULT_MIN_VERSION),
+        help=f"Minimum Blender version, e.g. 3.0  (default: {'.'.join(str(x) for x in DEFAULT_MIN_VERSION)})",
     )
     args = ap.parse_args()
 
@@ -694,6 +707,8 @@ def main():
         releases = refresh_cache(min_ver)
     else:
         releases = load_cache()
+
+    releases = filter_by_min_version(releases, min_ver)
 
     artifacts = filter_artifacts(releases, args.platform, args.arch, args.ext)
     if not artifacts:
