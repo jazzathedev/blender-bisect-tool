@@ -1,265 +1,414 @@
 #!/usr/bin/env python3
 """
-Download every Blender 2.80+ Windows x64 zip, extract with 7z into
-major-version subfolders, create a 'portable' folder in each, then
-send the zips to the Recycle Bin.
+Blender bulk downloader.
 
-Folder layout:
-  C:\\Users\\jazza\\Documents\\Blender\\Versions\\
-    2.80/
-      blender-2.80-windows64/        portable/
-    2.83/
-      blender-2.83.0-windows64/      portable/
-      blender-2.83.14-windows-x64/   portable/   ← naming changes at .14
-      ...
-    2.93/
-      blender-2.93.0-windows-x64/   portable/
-      ...
-    3.6/
-      blender-3.6.0-windows-x64/    portable/
-      ...
-    4.2/
-      blender-4.2.0-windows-x64/    portable/
-      ...
-    5.1/
-      blender-5.1.0-windows-x64/    portable/
+Discovers all releases from download.blender.org, caches metadata
+(URLs + SHA-256 hashes) to versions.json, then downloads, verifies,
+and extracts selected builds.
 
-Naming conventions on the release server:
-  2.80–2.82   blender-{X.Y}{letter?}-windows64.zip     (no patch number)
-  2.83.0–.13  blender-{X.Y.Z}-windows64.zip
-  2.83.14+    blender-{X.Y.Z}-windows-x64.zip          (hyphenated suffix)
-  2.93–5.x    blender-{X.Y.Z}-windows-x64.zip
+First run (or --refresh): scrapes the Blender release server.
+Subsequent runs: reads the cached versions.json.
 
-Requirements (auto-installed if missing):
-    send2trash
+Usage
+-----
+  # Discover/refresh cache, download default (Windows x64 zip):
+  python blender_download_all.py --refresh
 
-External tools required in PATH:
-    aria2c, 7z
+  # Use existing cache (default platform/arch/format):
+  python blender_download_all.py
+
+  # Different platform:
+  python blender_download_all.py --platform linux --arch x64 --ext tar.xz
+
+  # Re-discover, only 3.0+, macOS arm64:
+  python blender_download_all.py --refresh --min-version 3.0 --platform macos --arch arm64 --ext dmg
+
+Requirements (auto-installed if missing): send2trash
+External tools required in PATH:          aria2c, 7z
 """
 
+import argparse
+import hashlib
 import json
 import re
-import sys
-import subprocess
 import shutil
+import subprocess
+import sys
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# URLs — loaded from versions.json
-# ---------------------------------------------------------------------------
-#
-# versions.json entries support two patch formats:
-#
-#   "patches": ["", "a", 0, 2]   — explicit list; "" = no patch, "a" = letter
-#                                   suffix, int = numeric patch
-#   "range": [start, end]         — equivalent to range(start, end)
-#   "exclude": [11, 13]           — patch numbers to skip (used with "range")
-#
-# Both can be combined: "range" + "exclude" = range minus those patches.
-#
-
-_BASE = "https://download.blender.org/release"
-_VERSIONS_JSON = Path(__file__).parent / "versions.json"
-
-
-def _load_urls(json_path: Path) -> list[str]:
-    defs = json.loads(json_path.read_text(encoding="utf-8"))
-    urls = []
-    for entry in defs:
-        version = entry["version"]
-        suffix  = entry["suffix"]
-        if "patches" in entry:
-            patches = entry["patches"]
-        else:
-            start, end = entry["range"]
-            excluded   = set(entry.get("exclude", []))
-            patches    = [p for p in range(start, end) if p not in excluded]
-        folder = f"Blender{version}"
-        for p in patches:
-            if p == "":
-                name = f"blender-{version}-{suffix}.zip"
-            elif isinstance(p, str):      # letter suffix like "a"
-                name = f"blender-{version}{p}-{suffix}.zip"
-            else:                          # numeric patch
-                name = f"blender-{version}.{p}-{suffix}.zip"
-            urls.append(f"{_BASE}/{folder}/{name}")
-    return urls
-
-
-URLS = _load_urls(_VERSIONS_JSON)
-
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-
-ROOT_DIR = Path(__file__).parent
+ROOT_DIR    = Path(__file__).parent
+CACHE_FILE  = ROOT_DIR / "versions.json"
+ERAS_FILE   = ROOT_DIR / "blender_eras.json"
+BASE_URL    = "https://download.blender.org/release"
 CONCURRENCY = 16
 
+DEFAULT_MIN_VERSION = (2, 80)
+DEFAULT_PLATFORM    = "windows"
+DEFAULT_ARCH        = "x64"
+DEFAULT_EXT         = "zip"
+
+
 # ---------------------------------------------------------------------------
-# Helpers
+# HTTP
+# ---------------------------------------------------------------------------
+
+def _fetch(url: str) -> str:
+    with urllib.request.urlopen(url, timeout=30) as r:
+        return r.read().decode("utf-8", errors="replace")
+
+
+def _hrefs(html: str) -> list[str]:
+    """Extract href values, skipping parent-dir / query / anchor links."""
+    return [h for h in re.findall(r'href="([^"]+)"', html)
+            if not h.startswith(("../", "/", "?", "#"))]
+
+
+# ---------------------------------------------------------------------------
+# Era + platform classification
+# ---------------------------------------------------------------------------
+
+def _get_era(major: int, minor: int, eras: list) -> dict | None:
+    for era in eras:
+        lo = tuple(era["version_range"][0])
+        hi = era["version_range"][1]
+        if (major, minor) >= lo and (hi is None or (major, minor) < tuple(hi)):
+            return era
+    return None
+
+
+def _classify(filename: str, patterns: list) -> dict | None:
+    """Return the first platform_pattern entry whose regex matches filename."""
+    for p in patterns:
+        if re.search(p["regex"], filename):
+            return p
+    return None
+
+
+# ---------------------------------------------------------------------------
+# SHA-256
+# ---------------------------------------------------------------------------
+
+def _fetch_sha256_map(url: str) -> dict[str, str]:
+    """Fetch a .sha256 file; return {filename: hexdigest}."""
+    try:
+        text = _fetch(url)
+    except Exception:
+        return {}
+    out = {}
+    for line in text.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            out[parts[1].strip()] = parts[0].strip().lower()
+    return out
+
+
+def verify_sha256(path: Path, expected: str) -> bool:
+    if not expected:
+        return True   # no hash on record — skip silently
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    actual = h.hexdigest()
+    if actual != expected:
+        print(f"    SHA-256 MISMATCH on {path.name}")
+        print(f"      expected : {expected}")
+        print(f"      got      : {actual}")
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+def _discover_folder(folder: str, era: dict, platform_patterns: list) -> list[dict]:
+    """Scrape one BlenderX.Y/ listing; return artifact dicts."""
+    try:
+        html = _fetch(f"{BASE_URL}/{folder}/")
+    except Exception as e:
+        print(f"  WARNING: cannot fetch {folder}/: {e}")
+        return []
+
+    release_re = re.compile(era["release_regex"])
+    files = [h for h in _hrefs(html) if release_re.match(h)]
+    if not files:
+        return []
+
+    m = re.match(r"Blender(\d+)\.(\d+)$", folder)
+    major, minor = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+    sha_cache: dict[str, dict] = {}
+
+    def get_hash(fname: str) -> str:
+        tpl = era["hash_file"]
+        if era["hash_source"] == "folder":
+            hash_fname = tpl.format(major=major, minor=minor)
+        else:  # "patch" — extract version from artifact filename
+            pm = re.match(r"^blender-(\d+\.\d+(?:\.\d+)?[a-z]?)-", fname)
+            patch = pm.group(1) if pm else ""
+            hash_fname = tpl.format(patch=patch)
+        if hash_fname not in sha_cache:
+            sha_cache[hash_fname] = _fetch_sha256_map(f"{BASE_URL}/{folder}/{hash_fname}")
+        return sha_cache[hash_fname].get(fname, "")
+
+    artifacts = []
+    for fname in files:
+        info = _classify(fname, platform_patterns)
+        if info is None:
+            continue
+        artifacts.append({
+            "filename": fname,
+            "url":      f"{BASE_URL}/{folder}/{fname}",
+            "platform": info["platform"],
+            "arch":     info["arch"],
+            "ext":      info["ext"],
+            "sha256":   get_hash(fname),
+        })
+    return artifacts
+
+
+def discover_releases(min_version: tuple) -> list[dict]:
+    cfg      = json.loads(ERAS_FILE.read_text(encoding="utf-8"))
+    eras     = cfg["eras"]
+    patterns = cfg["platform_patterns"]
+
+    print("  Fetching release index…")
+    root_html = _fetch(f"{BASE_URL}/")
+
+    folder_eras: list[tuple] = []
+    for m in re.finditer(r'href="Blender(\d+)\.(\d+)/"', root_html):
+        major, minor = int(m.group(1)), int(m.group(2))
+        if (major, minor) < min_version:
+            continue
+        folder = f"Blender{major}.{minor}"
+        era = _get_era(major, minor, eras)
+        if era is None:
+            print(f"  WARNING: no era config for {folder} — skipping")
+            continue
+        folder_eras.append((major, minor, folder, era))
+
+    folder_eras.sort()
+    print(f"  Scraping {len(folder_eras)} version folder(s) ({CONCURRENCY} parallel)…")
+
+    # Submit all folder fetches; keep results in sorted order
+    with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
+        futures = [(pool.submit(_discover_folder, f, e, patterns), ma, mi, f)
+                   for ma, mi, f, e in folder_eras]
+
+    releases = []
+    for fut, major, minor, folder in futures:
+        try:
+            artifacts = fut.result()
+        except Exception as e:
+            print(f"  ERROR on {folder}: {e}")
+            continue
+
+        # Group artifacts by their version string (e.g. "3.0.0", "2.80", "2.81a")
+        by_ver: dict[str, list] = {}
+        for art in artifacts:
+            vm = re.match(r"^blender-(\S+?)-(?:windows|linux|mac)", art["filename"])
+            ver = vm.group(1) if vm else "?"
+            by_ver.setdefault(ver, []).append(art)
+
+        for ver in sorted(by_ver):
+            releases.append({"version": ver, "folder": folder, "artifacts": by_ver[ver]})
+
+    return releases
+
+
+# ---------------------------------------------------------------------------
+# Cache
+# ---------------------------------------------------------------------------
+
+def refresh_cache(min_version: tuple = DEFAULT_MIN_VERSION) -> list:
+    releases = discover_releases(min_version)
+    cache = {
+        "_fetched_at":  datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "_base_url":    BASE_URL,
+        "_min_version": list(min_version),
+        "releases":     releases,
+    }
+    CACHE_FILE.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    total_artifacts = sum(len(r["artifacts"]) for r in releases)
+    print(f"  Cached {len(releases)} releases / {total_artifacts} artifacts → {CACHE_FILE.name}")
+    return releases
+
+
+def load_cache() -> list:
+    if not CACHE_FILE.exists():
+        sys.exit("No versions.json found. Run with --refresh to discover releases.")
+    return json.loads(CACHE_FILE.read_text(encoding="utf-8"))["releases"]
+
+
+def filter_artifacts(releases: list, platform: str, arch: str, ext: str) -> list[dict]:
+    result = []
+    for rel in releases:
+        for art in rel["artifacts"]:
+            if art["platform"] == platform and art["arch"] == arch and art["ext"] == ext:
+                result.append(art)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Download (aria2c)
+# ---------------------------------------------------------------------------
+
+def _major_minor(filename: str) -> str:
+    m = re.search(r"blender-(\d+\.\d+)", filename)
+    return m.group(1) if m else "unknown"
+
+
+def _dest_dir(filename: str) -> Path:
+    d = ROOT_DIR / _major_minor(filename)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def download_all(artifacts: list) -> list[tuple]:
+    """Download missing files; return list of (artifact, local_path) for all."""
+    pending = []
+    for art in artifacts:
+        dest = _dest_dir(art["filename"]) / art["filename"]
+        if dest.exists():
+            print(f"  Already present: {art['filename']}")
+        else:
+            pending.append((art, dest))
+
+    if pending:
+        lines: list[str] = []
+        for art, dest in pending:
+            lines += [art["url"], f"  out={dest.name}", f"  dir={dest.parent}", ""]
+        input_file = ROOT_DIR / "_aria2c_input.txt"
+        input_file.write_text("\n".join(lines), encoding="utf-8")
+        print(f"  Downloading {len(pending)} file(s) with aria2c…")
+        try:
+            subprocess.run([
+                "aria2c",
+                f"--max-concurrent-downloads={CONCURRENCY}",
+                "--split=4", "--max-connection-per-server=4",
+                "--continue=true", "--auto-file-renaming=false",
+                "--console-log-level=warn", "--max-tries=5", "--retry-wait=4",
+                f"--input-file={input_file}",
+            ])
+        finally:
+            input_file.unlink(missing_ok=True)
+    else:
+        print("  All files already present — skipping download.")
+
+    return [(art, _dest_dir(art["filename"]) / art["filename"]) for art in artifacts]
+
+
+# ---------------------------------------------------------------------------
+# Verify
+# ---------------------------------------------------------------------------
+
+def verify_all(downloaded: list) -> bool:
+    ok_count = bad_count = skip_count = 0
+    for art, path in downloaded:
+        if not path.exists():
+            print(f"  [MISS] {path.name}")
+            bad_count += 1
+            continue
+        expected = art.get("sha256", "")
+        if not expected:
+            print(f"  [----] {path.name}  (no hash on record)")
+            skip_count += 1
+            continue
+        if verify_sha256(path, expected):
+            print(f"  [ OK ] {path.name}")
+            ok_count += 1
+        else:
+            bad_count += 1
+
+    print(f"  {ok_count} OK, {bad_count} bad/missing, {skip_count} skipped (no hash)")
+    if bad_count:
+        print("  WARNING: re-run to retry failed downloads, or delete and re-download manually.")
+    return bad_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Extract (7z, zips only)
+# ---------------------------------------------------------------------------
+
+def _extract_one(path: Path, out_dir: Path) -> bool:
+    stem = path.stem
+    target = out_dir / stem
+    if target.exists() and any(target.iterdir()):
+        (target / "portable").mkdir(exist_ok=True)
+        print(f"  Skip (exists): {stem}")
+        return True
+    print(f"  Extracting: {path.name}")
+    result = subprocess.run(
+        ["7z", "x", str(path), f"-o{out_dir}", "-y"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        print(f"  ERROR: {result.stderr.strip()}")
+        return False
+    if not target.exists():
+        candidates = sorted(
+            (d for d in out_dir.iterdir() if d.is_dir() and d.name.lower().startswith("blender")),
+            key=lambda d: d.stat().st_mtime, reverse=True,
+        )
+        if candidates:
+            target = candidates[0]
+        else:
+            print(f"  WARNING: extracted folder not found for {path.name}")
+            return True
+    (target / "portable").mkdir(exist_ok=True)
+    return True
+
+
+def extract_all(downloaded: list):
+    zips = [(art, path) for art, path in downloaded if path.exists() and art["ext"] == "zip"]
+    if not zips:
+        print(f"\n[3/4] No zips to extract.")
+        return
+    print(f"\n[3/4] Extracting {len(zips)} zip(s) ({CONCURRENCY} concurrent)…")
+    with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
+        futures = {pool.submit(_extract_one, path, path.parent): path for _, path in zips}
+        for fut in as_completed(futures):
+            try:
+                fut.result()
+            except Exception as e:
+                print(f"  EXCEPTION: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Recycle
+# ---------------------------------------------------------------------------
+
+def recycle_zips(downloaded: list):
+    from send2trash import send2trash
+    zips = [path for art, path in downloaded if path.exists() and art["ext"] == "zip"]
+    print(f"\n[4/4] Recycling {len(zips)} zip(s)…")
+    for path in zips:
+        send2trash(str(path))
+        print(f"  Recycled: {path.name}")
+
+
+# ---------------------------------------------------------------------------
+# Misc
 # ---------------------------------------------------------------------------
 
 def _check_tool(name: str):
     if shutil.which(name) is None:
-        sys.exit(f"ERROR: '{name}' not found in PATH. Please install it and try again.")
+        sys.exit(f"ERROR: '{name}' not found in PATH.")
 
 
 def _ensure_deps():
     try:
         import send2trash  # noqa: F401
     except ImportError:
-        print("Installing send2trash …")
+        print("Installing send2trash…")
         subprocess.run(
             [sys.executable, "-m", "pip", "install", "send2trash"],
             check=True, capture_output=True,
         )
-
-
-def _major_version(filename: str) -> str:
-    """'blender-4.2.10-windows-x64.zip' → '4.2', 'blender-2.80-windows64.zip' → '2.80'"""
-    m = re.search(r"blender-(\d+\.\d+)", filename)
-    if not m:
-        raise ValueError(f"Cannot parse major version from: {filename}")
-    return m.group(1)
-
-
-def _version_subdir(filename: str) -> Path:
-    """Return the major-version subfolder path for this zip, creating it if needed."""
-    d = ROOT_DIR / _major_version(filename)
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-# ---------------------------------------------------------------------------
-# Step 1 – Download with aria2c (one batch, CONCURRENCY simultaneous)
-# ---------------------------------------------------------------------------
-
-def download_all(urls: list[str]) -> list[tuple[Path, Path]]:
-    """
-    Download all zips into their major-version subfolders.
-    Returns list of (zip_path, extract_dir) for every zip present on disk.
-    """
-    ROOT_DIR.mkdir(parents=True, exist_ok=True)
-
-    url_to_dest: dict[str, Path] = {}
-    for url in urls:
-        fname = url.rsplit("/", 1)[-1]
-        url_to_dest[url] = _version_subdir(fname) / fname
-
-    pending = {url: dest for url, dest in url_to_dest.items() if not dest.exists()}
-    skipped = len(urls) - len(pending)
-    if skipped:
-        print(f"  Skipping {skipped} already-downloaded zip(s).")
-
-    if pending:
-        input_file = ROOT_DIR / "_aria2c_input.txt"
-        lines: list[str] = []
-        for url, dest in pending.items():
-            lines.append(url)
-            lines.append(f"  out={dest.name}")
-            lines.append(f"  dir={dest.parent}")
-            lines.append("")
-        input_file.write_text("\n".join(lines), encoding="utf-8")
-
-        print(f"  Downloading {len(pending)} zip(s) with aria2c …")
-        try:
-            result = subprocess.run(
-                [
-                    "aria2c",
-                    f"--max-concurrent-downloads={CONCURRENCY}",
-                    "--split=4",
-                    "--max-connection-per-server=4",
-                    "--continue=true",
-                    "--auto-file-renaming=false",
-                    "--console-log-level=warn",
-                    "--max-tries=5",
-                    "--retry-wait=4",
-                    f"--input-file={input_file}",
-                ],
-            )
-            if result.returncode != 0:
-                print(f"  WARNING: aria2c exited with code {result.returncode} — "
-                      f"some downloads may have failed. Re-run to retry missing zips.")
-        finally:
-            input_file.unlink(missing_ok=True)
-    else:
-        print("  All zips already present — skipping download step.")
-
-    results = []
-    for url, dest in url_to_dest.items():
-        if dest.exists():
-            results.append((dest, dest.parent))
-        else:
-            print(f"  WARNING: expected file not on disk after download: {dest.name}")
-    return results
-
-
-# ---------------------------------------------------------------------------
-# Step 2 – Extract with 7z (CONCURRENCY simultaneous)
-# ---------------------------------------------------------------------------
-
-def _extract_one(zip_path: Path, out_dir: Path) -> bool:
-    stem   = zip_path.stem       # e.g. blender-4.2.10-windows-x64
-    target = out_dir / stem
-
-    if target.exists() and any(target.iterdir()):
-        (target / "portable").mkdir(exist_ok=True)
-        print(f"  Skip (exists): {stem}")
-        return True
-
-    print(f"  Extracting: {zip_path.name}")
-    result = subprocess.run(
-        ["7z", "x", str(zip_path), f"-o{out_dir}", "-y"],
-        capture_output=True, text=True,
-    )
-    if result.returncode != 0:
-        print(f"  ERROR extracting {zip_path.name}:\n{result.stderr.strip()}")
-        return False
-
-    # Confirm folder; fall back to newest blender-* dir if stem didn't match exactly
-    if not target.exists():
-        candidates = sorted(
-            (d for d in out_dir.iterdir()
-             if d.is_dir() and d.name.lower().startswith("blender")),
-            key=lambda d: d.stat().st_mtime,
-            reverse=True,
-        )
-        if candidates:
-            target = candidates[0]
-        else:
-            print(f"  WARNING: extracted folder not found for {zip_path.name}")
-            return True
-
-    (target / "portable").mkdir(exist_ok=True)
-    print(f"  portable/ → {target.name}")
-    return True
-
-
-def extract_all(zip_infos: list[tuple[Path, Path]]):
-    print(f"\n[2/3] Extracting {len(zip_infos)} zip(s)  ({CONCURRENCY} concurrent) …")
-    with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
-        futures = {pool.submit(_extract_one, zp, od): zp for zp, od in zip_infos}
-        for fut in as_completed(futures):
-            zp = futures[fut]
-            try:
-                fut.result()
-            except Exception as exc:
-                print(f"  EXCEPTION on {zp.name}: {exc}")
-
-
-# ---------------------------------------------------------------------------
-# Step 3 – Recycle zips
-# ---------------------------------------------------------------------------
-
-def recycle_zips(zip_infos: list[tuple[Path, Path]]):
-    from send2trash import send2trash
-
-    zips = [zp for zp, _ in zip_infos if zp.exists()]
-    print(f"\n[3/3] Sending {len(zips)} zip(s) to Recycle Bin …")
-    for zp in zips:
-        send2trash(str(zp))
-        print(f"  Recycled: {zp.name}")
 
 
 # ---------------------------------------------------------------------------
@@ -267,24 +416,56 @@ def recycle_zips(zip_infos: list[tuple[Path, Path]]):
 # ---------------------------------------------------------------------------
 
 def main():
+    ap = argparse.ArgumentParser(description="Blender bulk downloader")
+    ap.add_argument("--refresh",     action="store_true",
+                    help="Re-scrape download.blender.org and rebuild versions.json")
+    ap.add_argument("--platform",    default=DEFAULT_PLATFORM,
+                    help=f"Platform to download  (default: {DEFAULT_PLATFORM})")
+    ap.add_argument("--arch",        default=DEFAULT_ARCH,
+                    help=f"Architecture          (default: {DEFAULT_ARCH})")
+    ap.add_argument("--ext",         default=DEFAULT_EXT,
+                    help=f"File format/extension (default: {DEFAULT_EXT})")
+    ap.add_argument("--min-version", default="2.80",
+                    help="Minimum Blender version, e.g. 3.0  (only used with --refresh, default: 2.80)")
+    args = ap.parse_args()
+
     _ensure_deps()
     _check_tool("aria2c")
     _check_tool("7z")
 
+    min_ver = tuple(int(x) for x in args.min_version.split("."))
+
     print("=" * 60)
-    print("  Blender bulk downloader / extractor")
-    print(f"  Root:    {ROOT_DIR}")
-    print(f"  Zips:    {len(URLS)}")
-    print(f"  Threads: {CONCURRENCY}")
+    print("  Blender bulk downloader")
+    print(f"  Filter   : {args.platform} / {args.arch} / .{args.ext}")
+    print(f"  Root     : {ROOT_DIR}")
     print("=" * 60)
 
-    print(f"\n[1/3] Downloading …")
-    zip_infos = download_all(URLS)
+    if args.refresh or not CACHE_FILE.exists():
+        if not args.refresh:
+            print("\nNo versions.json found — running discovery automatically.")
+        print(f"\n[0/4] Discovering releases (min version: {args.min_version})…")
+        releases = refresh_cache(min_ver)
+    else:
+        releases = load_cache()
 
-    extract_all(zip_infos)
-    recycle_zips(zip_infos)
+    artifacts = filter_artifacts(releases, args.platform, args.arch, args.ext)
+    if not artifacts:
+        sys.exit(
+            f"No {args.platform}/{args.arch} .{args.ext} builds found in cache.\n"
+            f"Try --refresh, or check available platforms/arches in versions.json."
+        )
 
-    print("\n✓ All done.")
+    print(f"\n[1/4] Downloading {len(artifacts)} file(s)…")
+    downloaded = download_all(artifacts)
+
+    print(f"\n[2/4] Verifying SHA-256 for {len(downloaded)} file(s)…")
+    verify_all(downloaded)
+
+    extract_all(downloaded)
+    recycle_zips(downloaded)
+
+    print("\n✓ Done.")
 
 
 if __name__ == "__main__":

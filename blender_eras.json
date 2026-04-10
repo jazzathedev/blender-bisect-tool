@@ -1,0 +1,43 @@
+{
+  "_comment": "Era configs for parsing the Blender release server. Edit regexes here if the server layout changes.",
+
+  "eras": [
+    {
+      "name": "legacy-2.8x",
+      "_comment": "2.80-2.82: no patch number in filename, one combined hash file per release, old platform naming. RCs are in the same folder — release_regex excludes them by only matching a single optional letter after the minor (e.g. 2.81a), so rc1/rc2 etc. fail to match.",
+      "version_range": [[2, 80], [2, 83]],
+      "release_regex": "^blender-\\d+\\.\\d+[a-z]?-",
+      "hash_file": "release{major}{minor}.sha256",
+      "hash_source": "folder"
+    },
+    {
+      "name": "modern",
+      "_comment": "2.83+: patch number in filename, one hash file per patch version.",
+      "version_range": [[2, 83], null],
+      "release_regex": "^blender-\\d+\\.\\d+\\.\\d+-",
+      "hash_file": "blender-{patch}.sha256",
+      "hash_source": "patch"
+    }
+  ],
+
+  "platform_patterns": [
+    {"regex": "-windows64\\.zip$",                    "platform": "windows", "arch": "x64",   "ext": "zip"},
+    {"regex": "-windows32\\.zip$",                    "platform": "windows", "arch": "x86",   "ext": "zip"},
+    {"regex": "-windows-x64\\.zip$",                  "platform": "windows", "arch": "x64",   "ext": "zip"},
+    {"regex": "-windows-arm64\\.zip$",                "platform": "windows", "arch": "arm64", "ext": "zip"},
+
+    {"regex": "-linux-x64\\.tar\\.xz$",               "platform": "linux",   "arch": "x64",   "ext": "tar.xz"},
+    {"regex": "-linux-glibc\\d+-x86_64\\.tar\\.bz2$", "platform": "linux",   "arch": "x64",   "ext": "tar.bz2"},
+    {"regex": "-linux-glibc\\d+-i686\\.tar\\.bz2$",   "platform": "linux",   "arch": "x86",   "ext": "tar.bz2"},
+
+    {"regex": "-macos-arm64\\.dmg$",                  "platform": "macos",   "arch": "arm64", "ext": "dmg"},
+    {"regex": "-macos-x64\\.dmg$",                    "platform": "macos",   "arch": "x64",   "ext": "dmg"},
+    {"regex": "-macOS\\.dmg$",                        "platform": "macos",   "arch": "x64",   "ext": "dmg"},
+
+    {"regex": "-windows-x64\\.msi$",                  "platform": "windows", "arch": "x64",   "ext": "msi"},
+    {"regex": "-windows-arm64\\.msi$",                "platform": "windows", "arch": "arm64", "ext": "msi"},
+    {"regex": "-windows64\\.msi$",                    "platform": "windows", "arch": "x64",   "ext": "msi"},
+    {"regex": "-windows-x64\\.msix$",                 "platform": "windows", "arch": "x64",   "ext": "msix"},
+    {"regex": "-windows-arm64\\.msix$",               "platform": "windows", "arch": "arm64", "ext": "msix"}
+  ]
+}

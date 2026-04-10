@@ -1,6 +1,9 @@
 # Blender installation folders (major.minor versioned dirs)
 [0-9]*/
 
+# Auto-generated release cache (rebuild with --refresh)
+versions.json
+
 # Leftover zips and aria2c temp file
 *.zip
 _aria2c_input.txt
