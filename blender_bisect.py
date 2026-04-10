@@ -19,6 +19,7 @@ _version_info_cache = {}
 # Discovery & sorting
 # ---------------------------------------------------------------------------
 
+
 def find_blender_exes():
     _system = platform.system()
     if _system == "Windows":
@@ -46,13 +47,13 @@ def version_sort_key(exe_path):
     the executable sits (2 levels for Windows/Linux, 5 for macOS .app).
     """
     for part in reversed(exe_path.parts):
-        m = re.search(r'(\d+)\.(\d+)(?:\.(\d+))?([a-z]?)', part)
+        m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?([a-z]?)", part)
         if m:
-            major  = int(m.group(1))
-            minor  = int(m.group(2))
-            patch  = int(m.group(3)) if m.group(3) else 0
+            major = int(m.group(1))
+            minor = int(m.group(2))
+            patch = int(m.group(3)) if m.group(3) else 0
             # letter suffix (e.g. "a" in 2.81a) means hotfix *after* the base release
-            suffix = ord(m.group(4)) - ord('a') + 1 if m.group(4) else 0
+            suffix = ord(m.group(4)) - ord("a") + 1 if m.group(4) else 0
             return (major, minor, patch, suffix)
     return (0, 0, 0, 0)
 
@@ -60,6 +61,7 @@ def version_sort_key(exe_path):
 # ---------------------------------------------------------------------------
 # Version info
 # ---------------------------------------------------------------------------
+
 
 def get_version_info(exe_path):
     """Run blender --version, parse output, return a compact formatted string."""
@@ -69,8 +71,7 @@ def get_version_info(exe_path):
 
     try:
         result = subprocess.run(
-            [str(exe_path), "--version"],
-            capture_output=True, text=True, timeout=30
+            [str(exe_path), "--version"], capture_output=True, text=True, timeout=30
         )
         out = result.stdout + result.stderr  # some versions write to stderr
     except Exception as e:
@@ -82,13 +83,15 @@ def get_version_info(exe_path):
         m = re.search(pattern, out)
         return m.group(1).strip() if m else "?"
 
-    version     = extract(r'Blender\s+(\S+)')
-    branch      = extract(r'build branch:\s*(\S+)')
-    commit_date = extract(r'build commit date:\s*(\S+)')
-    commit_time = extract(r'build commit time:\s*(\S+)')
-    build_hash  = extract(r'build hash:\s*(\S+)')
+    version = extract(r"Blender\s+(\S+)")
+    branch = extract(r"build branch:\s*(\S+)")
+    commit_date = extract(r"build commit date:\s*(\S+)")
+    commit_time = extract(r"build commit time:\s*(\S+)")
+    build_hash = extract(r"build hash:\s*(\S+)")
 
-    info = f"{version}, branch: {branch}, commit date: {commit_date} {commit_time}, hash: {build_hash}"
+    info = (
+        f"{version}, branch: {branch}, commit date: {commit_date} {commit_time}, hash: {build_hash}"
+    )
     _version_info_cache[key] = info
     return info
 
@@ -96,6 +99,7 @@ def get_version_info(exe_path):
 # ---------------------------------------------------------------------------
 # UI helpers
 # ---------------------------------------------------------------------------
+
 
 def banner(text, width=62):
     print("\n" + "─" * width)
@@ -135,6 +139,7 @@ def launch_and_test(exe_path, label, index, total):
 # Logging
 # ---------------------------------------------------------------------------
 
+
 def write_log(log_path, issue_name, results, last_good=None, first_broken=None):
     """Write (or overwrite) the log file. Call after every test so partial
     results are preserved if the user quits early."""
@@ -167,6 +172,7 @@ def write_log(log_path, issue_name, results, last_good=None, first_broken=None):
 # Main bisect logic
 # ---------------------------------------------------------------------------
 
+
 def main():
     print()
     print("╔══════════════════════════════════════════════════════════╗")
@@ -176,14 +182,14 @@ def main():
     print("\nScanning for Blender installations…")
     exes = find_blender_exes()
     total = len(exes)
-    print(f"Found {total} versions  (oldest: index 0, newest: index {total-1})\n")
+    print(f"Found {total} versions  (oldest: index 0, newest: index {total - 1})\n")
 
     issue_name = input("Issue name / description: ").strip() or "unnamed_issue"
-    safe_name  = re.sub(r'[^\w\-]', '_', issue_name)
-    log_path   = VERSIONS_DIR / f"{safe_name}_bisect.log"
+    safe_name = re.sub(r"[^\w\-]", "_", issue_name)
+    log_path = VERSIONS_DIR / f"{safe_name}_bisect.log"
     print(f"Log file: {log_path}\n")
 
-    results = []   # list of (version_info, True/False/None)
+    results = []  # list of (version_info, True/False/None)
 
     # ── Step 1: test the NEWEST version ────────────────────────────────────
     hi = total - 1
@@ -224,7 +230,7 @@ def main():
     print(f"\nBisecting between index {lo} (GOOD) and index {hi} (BAD)…")
     print(f"This will take at most {(hi - lo - 1).bit_length()} more test(s).\n")
 
-    last_good_info    = _version_info_cache.get(str(exes[lo]), "?")
+    last_good_info = _version_info_cache.get(str(exes[lo]), "?")
     first_broken_info = _version_info_cache.get(str(exes[hi]), "?")
 
     while hi - lo > 1:
@@ -251,10 +257,10 @@ def main():
 
         results.append((vi, status))
 
-        if status:          # mid is bad → new upper bound
+        if status:  # mid is bad → new upper bound
             hi = mid
             first_broken_info = vi
-        else:               # mid is good → new lower bound
+        else:  # mid is good → new lower bound
             lo = mid
             last_good_info = vi
 
