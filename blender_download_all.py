@@ -30,6 +30,8 @@ External tools required in PATH:          aria2c, 7z
 import argparse
 import hashlib
 import json
+import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -287,7 +289,7 @@ def download_all(artifacts: list) -> list[tuple]:
         elif art["ext"] in EXTRACTABLE:
             # Archive may have been extracted then recycled — check the extracted folder
             name = art["filename"]
-            for suffix in (".tar.xz", ".tar.bz2", ".zip"):
+            for suffix in (".tar.xz", ".tar.bz2", ".zip", ".dmg"):
                 if name.endswith(suffix):
                     stem = name[: -len(suffix)]
                     break
@@ -370,7 +372,7 @@ def verify_all(downloaded: list) -> bool:
 # Extract (7z — zip, tar.xz, tar.bz2; dmg skipped on Windows)
 # ---------------------------------------------------------------------------
 
-EXTRACTABLE = {"zip", "tar.xz", "tar.bz2"}
+EXTRACTABLE = {"zip", "tar.xz", "tar.bz2", "dmg"}
 
 
 def _7z(args: list, **kwargs) -> subprocess.CompletedProcess:
@@ -388,10 +390,50 @@ def _find_extracted(out_dir: Path, mtime_after: float) -> Path | None:
     return candidates[0] if candidates else None
 
 
+def _extract_dmg(path: Path, out_dir: Path, stem: str) -> bool:
+    """Mount a DMG with hdiutil, copy Blender.app into out_dir/stem/. macOS only."""
+    r = subprocess.run(
+        ["hdiutil", "attach", str(path), "-nobrowse", "-readonly", "-plist"],
+        capture_output=True,
+    )
+    if r.returncode != 0:
+        print(f"  ERROR mounting {path.name}: {r.stderr.decode().strip()}")
+        return False
+
+    try:
+        plist  = plistlib.loads(r.stdout)
+        mpoint = next(
+            (Path(e["mount-point"]) for e in plist.get("system-entities", [])
+             if "mount-point" in e),
+            None,
+        )
+    except Exception as e:
+        print(f"  ERROR parsing hdiutil output: {e}")
+        return False
+
+    if not mpoint:
+        print(f"  ERROR: no mount point found for {path.name}")
+        return False
+
+    try:
+        apps = list(mpoint.glob("*.app"))
+        if not apps:
+            print(f"  ERROR: no .app found in {mpoint}")
+            return False
+        target = out_dir / stem
+        target.mkdir(parents=True, exist_ok=True)
+        dest_app = target / apps[0].name
+        print(f"  Copying {apps[0].name} → {stem}/")
+        shutil.copytree(str(apps[0]), str(dest_app), symlinks=True)
+        return True
+    finally:
+        subprocess.run(["hdiutil", "detach", str(mpoint)], capture_output=True)
+
+
 def _extract_one(path: Path, out_dir: Path, ext: str) -> bool:
-    # Derive expected folder name: strip all archive suffixes (.tar.xz, .tar.bz2, .zip)
+    # Derive expected folder name: strip all archive suffixes
     name = path.name
-    for suffix in (".tar.xz", ".tar.bz2", ".zip"):
+    for suffix in (".tar.xz", ".tar.bz2", ".zip", ".dmg"):
         if name.endswith(suffix):
             stem = name[: -len(suffix)]
             break
@@ -432,6 +474,12 @@ def _extract_one(path: Path, out_dir: Path, ext: str) -> bool:
         if r.returncode != 0:
             print(f"  ERROR (untar): {r.stderr.strip()}")
             return False
+
+    elif ext == "dmg":
+        if platform.system() != "Darwin":
+            print(f"  Skipping DMG (not macOS): {path.name}")
+            return True
+        return _extract_dmg(path, out_dir, stem)
 
     else:
         print(f"  Skipping unsupported format: {path.name}")
@@ -476,7 +524,13 @@ def extract_all(downloaded: list):
 
 def recycle_archives(downloaded: list):
     from send2trash import send2trash
-    archives = [path for art, path in downloaded if path.exists() and art["ext"] in EXTRACTABLE]
+    is_macos = platform.system() == "Darwin"
+    archives = [
+        path for art, path in downloaded
+        if path.exists()
+        and art["ext"] in EXTRACTABLE
+        and (art["ext"] != "dmg" or is_macos)  # only recycle DMGs on macOS (where they were extracted)
+    ]
     print(f"\n[4/4] Recycling {len(archives)} archive(s)…")
     for path in archives:
         send2trash(str(path))

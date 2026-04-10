@@ -4,6 +4,7 @@ Blender Bisect Tool
 Scans for all Blender versions and binary-searches for the version that introduced an issue.
 """
 
+import platform
 import re
 import subprocess
 import sys
@@ -19,23 +20,33 @@ _version_info_cache = {}
 # ---------------------------------------------------------------------------
 
 def find_blender_exes():
-    # Fixed 2-level glob: {major.minor}/{version-folder}/blender.exe
-    # Far faster than rglob since it never descends into Blender's own subdirectories.
-    exes = list(VERSIONS_DIR.glob("*/*/blender.exe"))
+    _system = platform.system()
+    if _system == "Windows":
+        # {major.minor}/{version-folder}/blender.exe
+        pattern = "*/*/blender.exe"
+    elif _system == "Darwin":
+        # {major.minor}/{version-folder}/Blender.app/Contents/MacOS/Blender
+        pattern = "*/*/Blender.app/Contents/MacOS/Blender"
+    else:  # Linux
+        # {major.minor}/{version-folder}/blender  (filter dirs out below)
+        pattern = "*/*/blender"
+
+    exes = [p for p in VERSIONS_DIR.glob(pattern) if p.is_file()]
     if not exes:
-        print("No blender.exe files found.")
+        print(f"No Blender executables found (pattern: {pattern})")
         sys.exit(1)
     exes.sort(key=version_sort_key)
     return exes
 
 
 def version_sort_key(exe_path):
-    """Return a tuple that sorts versions chronologically oldest→newest."""
-    # Try the immediate parent folder name first, then fall back to grandparent.
-    for name in (exe_path.parent.name, exe_path.parent.parent.name):
-        # Matches: blender-2.80, blender-2.81a, blender-2.83.14, blender-5.1.0,
-        #          or plain "2.93" / "4.0" style directory names.
-        m = re.search(r'(\d+)\.(\d+)(?:\.(\d+))?([a-z]?)', name)
+    """Return a tuple that sorts versions chronologically oldest→newest.
+
+    Walks path parts from right to left so it works regardless of how deep
+    the executable sits (2 levels for Windows/Linux, 5 for macOS .app).
+    """
+    for part in reversed(exe_path.parts):
+        m = re.search(r'(\d+)\.(\d+)(?:\.(\d+))?([a-z]?)', part)
         if m:
             major  = int(m.group(1))
             minor  = int(m.group(2))
